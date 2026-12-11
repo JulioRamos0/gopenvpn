@@ -40,6 +40,7 @@ The frontend operates statelessly regarding persistence, deriving its "truth" fr
    - `updateStatus()` hits `/api/status` to determine the global VPN state (`connected`, `disconnected`, `connecting`, or `auth_required`).
 2. **UI State Transitions**:
    - `setUIState(state)` dynamically modifies classes on the `#statusCard`, manages button visibility, and updates text labels.
+   - When multiple VPN profiles are configured (`available_profiles.length > 1`, e.g., both `OPENVPN_PROFILE` and `AWSVPN_PROFILE`), a profile selector (`#vpnProfileSelect`) is displayed in the disconnected state so the user can choose which profile to connect. While connected or connecting, the selector is hidden and the active profile name is shown in `#statusText`.
    - For `auth_required`, it dynamically reveals the SSO link.
    - When disconnecting (`stopVPN()`), `setUIState('disconnected')` is triggered immediately for optimistic UI response, ensuring the user is returned to the disconnected state and the connect action is re-enabled without being blocked by network latency or hanging interfaces.
 3. **Tab Switching**:

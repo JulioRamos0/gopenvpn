@@ -12,6 +12,7 @@ var Version = "dev"
 type Config struct {
 	Port           int
 	OpenVPNProfile string
+	AWSVPNProfile  string
 }
 
 func LoadConfig() (*Config, error) {
@@ -30,12 +31,14 @@ func LoadConfig() (*Config, error) {
 	}
 
 	profileB64 := os.Getenv("OPENVPN_PROFILE")
-	if profileB64 == "" {
-		return nil, fmt.Errorf("OPENVPN_PROFILE environment variable is not defined")
+	awsProfileB64 := os.Getenv("AWSVPN_PROFILE")
+	if profileB64 == "" && awsProfileB64 == "" {
+		return nil, fmt.Errorf("neither OPENVPN_PROFILE nor AWSVPN_PROFILE environment variable is defined")
 	}
 
 	return &Config{
 		Port:           port,
 		OpenVPNProfile: profileB64,
+		AWSVPNProfile:  awsProfileB64,
 	}, nil
 }

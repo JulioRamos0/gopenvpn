@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -18,19 +19,20 @@ import (
 
 // SSOAuthSession tracks active AWS SSO login process
 type SSOAuthSession struct {
-	AuthURL   string    `json:"auth_url"`
-	UserCode  string    `json:"user_code"`
-	ExpiresAt time.Time `json:"expires_at"`
-	Done      bool      `json:"done"`
-	Error     string    `json:"error,omitempty"`
+	AuthURL   string             `json:"auth_url"`
+	UserCode  string             `json:"user_code"`
+	ExpiresAt time.Time          `json:"expires_at"`
+	Done      bool               `json:"done"`
+	Error     string             `json:"error,omitempty"`
+	cancel    context.CancelFunc `json:"-"`
 }
 
 var (
 	ssoSessions   = make(map[string]*SSOAuthSession)
 	ssoSessionsMu sync.RWMutex
 
-	reSSOURL  = regexp.MustCompile(`https://[^\s]+(?:device\?user_code=[A-Z0-9-]+|start/#/device\?user_code=[A-Z0-9-]+|device[^\s]*|amazonaws\.com/?[^\s]*)`)
-	reSSOCode = regexp.MustCompile(`([A-Z0-9]{4}-[A-Z0-9]{4}|[A-Z0-9]{8})`)
+	reSSOURL  = regexp.MustCompile(`https://[^\s]+`)
+	reSSOCode = regexp.MustCompile(`\b([A-Z0-9]{4}-[A-Z0-9]{4})\b`)
 )
 
 // GetAWSDir returns the path to ~/.aws directory in a cross-platform way.
@@ -185,18 +187,67 @@ func upsertINISection(filename, sectionHeader string, newSectionLines []string) 
 	return os.WriteFile(filename, []byte(content), 0600)
 }
 
-// CheckSSOAuthenticated runs `aws sts get-caller-identity --profile <profile>` to verify if the profile has valid credentials
+type ssoCacheToken struct {
+	StartURL    string `json:"startUrl"`
+	AccessToken string `json:"accessToken"`
+	ExpiresAt   string `json:"expiresAt"`
+}
+
+// hasValidCachedSSOToken performs an instant (<1ms) check on ~/.aws/sso/cache/*.json
+// so periodic UI polling never blocks on slow DNS/network calls.
+func hasValidCachedSSOToken() bool {
+	awsDir, err := GetAWSDir()
+	if err != nil {
+		return false
+	}
+	cacheDir := filepath.Join(awsDir, "sso", "cache")
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return false
+	}
+	now := time.Now().UTC()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(cacheDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		var tok ssoCacheToken
+		if err := json.Unmarshal(data, &tok); err != nil {
+			continue
+		}
+		if tok.AccessToken == "" || tok.ExpiresAt == "" {
+			continue
+		}
+		// AWS CLI writes RFC3339 / ISO8601 UTC timestamps (e.g. "2026-12-11T08:39:35Z" or "...UTC")
+		expStr := strings.ReplaceAll(tok.ExpiresAt, "UTC", "Z")
+		if exp, err := time.Parse(time.RFC3339, expStr); err == nil {
+			if exp.After(now.Add(30 * time.Second)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CheckSSOAuthenticated checks if the AWS SSO profile has a valid cached token,
+// falling back to `aws sts get-caller-identity` only when needed.
 func CheckSSOAuthenticated(profile string) bool {
+	if hasValidCachedSSOToken() {
+		return true
+	}
+
 	if profile == "" {
 		profile = "default"
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "aws", "sts", "get-caller-identity", "--profile", profile)
-	err := cmd.Run()
-	return err == nil
+	return cmd.Run() == nil
 }
 
 // GetSSOSession returns the current SSO auth session for a tunnel
@@ -226,18 +277,25 @@ func StartSSOLogin(t Tunnel) (*SSOAuthSession, error) {
 		return nil, fmt.Errorf("failed to prepare AWS config: %v", err)
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+
 	ssoSessionsMu.Lock()
+	if prev, exists := ssoSessions[t.ID]; exists && !prev.Done && prev.cancel != nil {
+		prev.cancel()
+	}
 	sess := &SSOAuthSession{
 		ExpiresAt: time.Now().Add(10 * time.Minute),
+		cancel:    cancel,
 	}
 	ssoSessions[t.ID] = sess
 	ssoSessionsMu.Unlock()
 
 	setStatus(t.ID, "authenticating")
 
-	cmd := exec.Command("aws", "sso", "login", "--profile", profile, "--no-browser")
+	cmd := exec.CommandContext(ctx, "aws", "sso", "login", "--profile", profile, "--no-browser")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		cancel()
 		ssoSessionsMu.Lock()
 		sess.Error = err.Error()
 		sess.Done = true
@@ -247,11 +305,13 @@ func StartSSOLogin(t Tunnel) (*SSOAuthSession, error) {
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		cancel()
 		stdout.Close()
 		return nil, err
 	}
 
 	if err := cmd.Start(); err != nil {
+		cancel()
 		ssoSessionsMu.Lock()
 		sess.Error = err.Error()
 		sess.Done = true
@@ -262,55 +322,49 @@ func StartSSOLogin(t Tunnel) (*SSOAuthSession, error) {
 
 	r := io.MultiReader(stdout, stderr)
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 256*1024)
 
 	// Stream reader in background to capture auth URL & code
 	go func() {
+		defer cancel()
+		expectAutofillURL := false
+
 		for scanner.Scan() {
 			line := scanner.Text()
 			log.Printf("[AWS SSO %s] %s", profile, line)
 
-			// Try find URL
+			if strings.Contains(strings.ToLower(line), "autofill") {
+				expectAutofillURL = true
+			}
+
+			// Capture verification URL (supports signin.aws, awsapps.com, and amazonaws.com)
 			if match := reSSOURL.FindString(line); match != "" {
+				cleanURL := strings.TrimSpace(match)
 				ssoSessionsMu.Lock()
-				// If we find an upgraded URL with user_code parameter, prefer it
-				if sess.AuthURL == "" || strings.Contains(match, "user_code=") {
-					sess.AuthURL = strings.TrimSpace(match)
+				if sess.AuthURL == "" || expectAutofillURL || strings.Contains(cleanURL, "user_code=") {
+					sess.AuthURL = cleanURL
+					expectAutofillURL = false
+				}
+				if strings.Contains(sess.AuthURL, "user_code=") {
+					parts := strings.Split(sess.AuthURL, "user_code=")
+					if len(parts) > 1 {
+						codePart := strings.Split(parts[1], "&")[0]
+						if codeMatch := reSSOCode.FindString(codePart); codeMatch != "" {
+							sess.UserCode = codeMatch
+						}
+					}
 				}
 				ssoSessionsMu.Unlock()
 			}
 
-			// Try find User Code from URL query param if present
-			if sess.AuthURL != "" && strings.Contains(sess.AuthURL, "user_code=") {
-				parts := strings.Split(sess.AuthURL, "user_code=")
-				if len(parts) > 1 {
-					codePart := strings.Split(parts[1], "&")[0]
-					if match := reSSOCode.FindString(codePart); match != "" {
-						ssoSessionsMu.Lock()
-						sess.UserCode = match
-						ssoSessionsMu.Unlock()
+			// Capture User Code (XXXX-XXXX) from text output
+			if !strings.Contains(line, "http") {
+				if codeMatch := reSSOCode.FindString(line); codeMatch != "" {
+					ssoSessionsMu.Lock()
+					if sess.UserCode == "" {
+						sess.UserCode = codeMatch
 					}
-				}
-			}
-
-			// Try find User Code from text output
-			if sess.UserCode == "" {
-				// AWS CLI typically prints: "Then enter the code:\n\nXXXX-XXXX" or "code: XXXX-XXXX"
-				if strings.Contains(strings.ToLower(line), "code") {
-					parts := strings.Split(line, ":")
-					if len(parts) > 1 {
-						codeCandidate := strings.TrimSpace(parts[1])
-						if match := reSSOCode.FindString(codeCandidate); match != "" {
-							ssoSessionsMu.Lock()
-							sess.UserCode = match
-							ssoSessionsMu.Unlock()
-						}
-					}
-				} else {
-					if match := reSSOCode.FindString(line); match != "" && !strings.Contains(line, "http") {
-						ssoSessionsMu.Lock()
-						sess.UserCode = match
-						ssoSessionsMu.Unlock()
-					}
+					ssoSessionsMu.Unlock()
 				}
 			}
 		}
@@ -326,24 +380,31 @@ func StartSSOLogin(t Tunnel) (*SSOAuthSession, error) {
 		if waitErr != nil {
 			sess.Error = waitErr.Error()
 			setStatus(t.ID, "needs_login")
+			ssoSessionsMu.Unlock()
 		} else {
-			log.Printf("[AWS SSO %s] Authentication successful!", profile)
+			log.Printf("[AWS SSO %s] Authentication successful! Auto-starting tunnel %s...", profile, t.Name)
 			setStatus(t.ID, "stopped")
+			ssoSessionsMu.Unlock()
+
+			// Automatically start the tunnel once SSO authorization completes
+			if err := StartTunnel(t); err != nil {
+				log.Printf("[AWS SSO %s] Auto-start tunnel error: %v", profile, err)
+			}
 		}
-		ssoSessionsMu.Unlock()
 	}()
 
-	// Wait up to 3 seconds to catch the URL and code immediately for initial API response
-	deadline := time.Now().Add(3 * time.Second)
+	// Wait up to 8 seconds to catch the URL and code immediately for initial API response
+	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		ssoSessionsMu.RLock()
 		hasURL := sess.AuthURL != ""
 		hasCode := sess.UserCode != ""
+		isDone := sess.Done
 		ssoSessionsMu.RUnlock()
-		if hasURL && hasCode {
+		if (hasURL && hasCode) || isDone {
 			break
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 	}
 
 	return sess, nil

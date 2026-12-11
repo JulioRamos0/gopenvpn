@@ -82,7 +82,7 @@ El estado y definición de los túneles se persistirá de manera local en `data/
 
 ## 4. Endpoints API (Go Backend)
 - **`GET /api/tunnels`**: Lista todos los túneles y su estado en memoria (`stopped`, `connected`, `needs_login`, `authenticating`, `error`).
-  - Para túneles SSO, el backend valida periódicamente o on-demand la vigencia del token (`aws sts get-caller-identity --profile <perfil>`).
+  - Para túneles SSO, el backend valida de forma instantánea el caché local de tokens OIDC (`~/.aws/sso/cache/*.json`) para evitar bloqueos por red/DNS en cada polling, usando `aws sts get-caller-identity --profile <perfil>` únicamente como respaldo.
   - Si el token expiró o no existe sesión activa, expone `sso_authenticated: false` y el túnel pasa a estado `needs_login`.
 - **`POST /api/tunnels`**: Crea un nuevo túnel en `data/tunnels.json` y genera/actualiza la configuración del perfil AWS en `~/.aws/config`.
 - **`PUT /api/tunnels/:id`**: Actualiza los datos de un túnel existente.
@@ -98,9 +98,10 @@ El estado y definición de los túneles se persistirá de manera local en `data/
   ```
 - **`POST /api/tunnels/:id/sso-login`**: Inicia el proceso de autenticación ejecutando en segundo plano:
   `aws sso login --profile <perfil> --no-browser`
-  - Intercepta en `stdout` la URL de verificación (`auth_url`) y el código del dispositivo (`user_code`).
+  - Intercepta en `stdout`/`stderr` la URL de verificación (`auth_url`, soportando tanto el flujo OAuth PAR moderno `https://<region>.signin.aws/platform/authorize?request_uri=...` de AWS CLI v2 como las URLs clásicas `awsapps.com` / `amazonaws.com`) y el código del dispositivo (`user_code`).
+  - En el frontend, si la URL utiliza `request_uri=` (OAuth PAR), se abre tal cual sin concatenar parámetros adicionales; además, la pestaña se abre sincrónicamente durante el clic del usuario para evitar bloqueos de popups del navegador.
   - Cambia el estado a `authenticating`.
-  - El backend mantiene un worker o listener que espera a que el usuario complete la autorización en el navegador para marcar la sesión como `sso_authenticated: true`.
+  - El backend mantiene un worker que espera a que el usuario complete la autorización en el navegador; al finalizar con éxito, marca la sesión como autenticada e **inicia automáticamente el túnel** (`StartTunnel`), verificando la apertura real del puerto local antes de pasar el estado a `connected`.
 - **`POST /api/tunnels/:id/start`**: Inicia el subproceso SSM o la conexión SSH.
   - Si es de tipo SSO y `sso_authenticated == false`, rechaza el inicio directo e instruye a completar el login SSO primero o dispara el flujo de login.
 - **`POST /api/tunnels/:id/stop`**: Apaga y limpia los subprocesos del túnel seleccionado.

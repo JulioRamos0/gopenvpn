@@ -18,8 +18,10 @@ services:
       - "8083:8083"
       - "8084:8084"
       - "17000:17000"
+      - "35001:35001"
     environment:
       - OPENVPN_PROFILE=${OPENVPN_PROFILE}
+      - AWSVPN_PROFILE=${AWSVPN_PROFILE:-}
     dns:
       - ${VPN_DNS}
       - 8.8.8.8

@@ -26,7 +26,7 @@ func main() {
 	// API Routes
 	mux.HandleFunc("/api/start", api.StartHandler(cfg))
 	mux.HandleFunc("/api/stop", api.StopHandler())
-	mux.HandleFunc("/api/status", api.StatusHandler())
+	mux.HandleFunc("/api/status", api.StatusHandler(cfg))
 	mux.HandleFunc("/api/proxies", api.ProxiesHandler())
 	mux.HandleFunc("/api/tunnels", api.TunnelsHandler(cfg))
 	mux.HandleFunc("/api/tunnels/", api.TunnelsHandler(cfg))

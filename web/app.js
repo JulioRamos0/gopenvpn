@@ -17,6 +17,38 @@ const btnDisconnect = document.getElementById('btnDisconnect');
 const btnAuth = document.getElementById('btnAuth');
 const statusCard = document.getElementById('statusCard');
 const statusText = document.getElementById('statusText');
+const vpnProfileSelect = document.getElementById('vpnProfileSelect');
+
+let availableProfiles = [];
+let activeProfile = '';
+
+function getProfileLabel(profile) {
+    if (profile === 'awsvpn') return 'AWS VPN';
+    if (profile === 'openvpn') return 'OpenVPN';
+    return profile;
+}
+
+function renderProfileSelector(profiles, isConnected) {
+    if (!vpnProfileSelect) return;
+    if (Array.isArray(profiles) && profiles.length > 1) {
+        const currentVal = vpnProfileSelect.value;
+        if (vpnProfileSelect.options.length !== profiles.length) {
+            vpnProfileSelect.innerHTML = '';
+            profiles.forEach(p => {
+                const opt = document.createElement('option');
+                opt.value = p;
+                opt.innerText = `Profile: ${getProfileLabel(p)}`;
+                vpnProfileSelect.appendChild(opt);
+            });
+            if (currentVal && profiles.includes(currentVal)) {
+                vpnProfileSelect.value = currentVal;
+            }
+        }
+        vpnProfileSelect.style.display = isConnected ? 'none' : 'block';
+    } else {
+        vpnProfileSelect.style.display = 'none';
+    }
+}
 
 setInterval(() => {
     updateStatus();
@@ -31,6 +63,12 @@ async function updateStatus() {
             document.getElementById('appVersion').innerText = data.version;
             document.getElementById('appVersion').style.display = 'inline-block';
         }
+        if (Array.isArray(data.available_profiles)) {
+            availableProfiles = data.available_profiles;
+        }
+        activeProfile = data.active_profile || '';
+        renderProfileSelector(availableProfiles, data.connected);
+
         if (data.connected) {
             setUIState('connected');
         } else if (statusCard.classList.contains('connected')) {
@@ -51,20 +89,24 @@ function setUIState(state, authUrl = null) {
     btnAuth.style.display = 'none';
 
     if (state === 'connected') {
-        statusText.innerText = 'VPN Connected';
+        statusText.innerText = activeProfile ? `VPN Connected (${getProfileLabel(activeProfile)})` : 'VPN Connected';
         btnDisconnect.style.display = 'flex';
+        if (vpnProfileSelect) vpnProfileSelect.style.display = 'none';
     } else if (state === 'connecting') {
         statusText.innerText = 'Starting...';
         btnConnect.style.display = 'flex';
         btnConnect.classList.add('loading');
+        if (vpnProfileSelect) vpnProfileSelect.style.display = 'none';
     } else if (state === 'auth_required') {
         statusText.innerText = 'Authentication Required';
         btnAuth.href = authUrl;
         btnAuth.style.display = 'flex';
         statusCard.className = `glass-card status-card connecting`;
+        if (vpnProfileSelect) vpnProfileSelect.style.display = 'none';
     } else {
         statusText.innerText = 'Disconnected';
         btnConnect.style.display = 'flex';
+        renderProfileSelector(availableProfiles, false);
     }
 }
 
@@ -72,8 +114,14 @@ async function startVPN() {
     if (btnConnect.classList.contains('loading')) return;
     setUIState('connecting');
 
+    const selectedProfile = (vpnProfileSelect && vpnProfileSelect.value) ? vpnProfileSelect.value : (availableProfiles[0] || 'openvpn');
+
     try {
-        const res = await fetch('/api/start', { method: 'POST' });
+        const res = await fetch('/api/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ profile: selectedProfile })
+        });
         const data = await res.json();
 
         if (data.url) {
@@ -238,10 +286,7 @@ function renderTunnels() {
             if (t.status === 'authenticating') {
                 actBtn = `<button class="icon-btn sso-auth" disabled style="opacity:0.8;"><svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg><span>Waiting...</span></button>`;
                 if (t.sso_auth_url) {
-                    let openUrl = t.sso_auth_url;
-                    if (t.sso_user_code && !openUrl.includes('user_code=')) {
-                        openUrl += (openUrl.includes('?') ? '&' : '?') + 'user_code=' + encodeURIComponent(t.sso_user_code);
-                    }
+                    let openUrl = buildSSOOpenURL(t.sso_auth_url, t.sso_user_code);
 
                     ssoBox = `
                                 <div class="sso-auth-box">
@@ -296,24 +341,39 @@ function renderTunnels() {
     }
 }
 
+function buildSSOOpenURL(authUrl, userCode) {
+    if (!authUrl) return '';
+    if (userCode && !authUrl.includes('user_code=') && !authUrl.includes('request_uri=')) {
+        return authUrl + (authUrl.includes('?') ? '&' : '?') + 'user_code=' + encodeURIComponent(userCode);
+    }
+    return authUrl;
+}
+
 async function triggerSSOLogin(id) {
+    // Open blank tab synchronously inside user click gesture so popup blockers don't block it
+    const authWin = window.open('about:blank', '_blank');
     try {
         const res = await fetch(`/api/tunnels/${id}/sso-login`, { method: 'POST' });
         if (res.ok) {
             const data = await res.json();
             if (data.auth_url) {
-                let openUrl = data.auth_url;
-                if (data.user_code && !openUrl.includes('user_code=')) {
-                    openUrl += (openUrl.includes('?') ? '&' : '?') + 'user_code=' + encodeURIComponent(data.user_code);
+                const openUrl = buildSSOOpenURL(data.auth_url, data.user_code);
+                if (authWin) {
+                    authWin.location.href = openUrl;
+                } else {
+                    window.open(openUrl, '_blank');
                 }
-                window.open(openUrl, '_blank');
+            } else if (authWin) {
+                authWin.close();
             }
             fetchTunnels(false);
         } else {
+            if (authWin) authWin.close();
             const err = await res.text();
             alert("Error starting SSO login: " + err);
         }
     } catch (e) {
+        if (authWin) authWin.close();
         alert("Error connecting to server.");
     }
 }

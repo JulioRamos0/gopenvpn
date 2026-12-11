@@ -13,23 +13,30 @@ Antes de iniciar cualquier conexión, la aplicación garantiza que el entorno op
 - **Dispositivo TUN**: Si no se encuentra `/dev/net/tun`, la aplicación crea el nodo de dispositivo ejecutando `mknod c 10 200` usando `sudo`.
 - **Demonio D-Bus**: Se asegura la existencia de `/run/dbus`, se genera un UUID y se arranca el demonio mediante `dbus-daemon --system --fork`. Esto es crítico para la comunicación interna de `openvpn3`.
 
-## 4. Ingesta y Gestión del Perfil OpenVPN (`initVPN`)
-- La configuración para el cliente VPN se inyecta mediante la variable de entorno `OPENVPN_PROFILE`.
-- Esta variable debe contener el archivo `.ovpn` codificado en formato **Base64**.
-- La aplicación decodifica el perfil en tiempo de ejecución y lo almacena físicamente en `/tmp/vpn/servipar.ovpn` para ser consumido por el CLI de openvpn.
+## 4. Ingesta y Gestión de Perfiles OpenVPN (`InitVPN`)
+- La configuración para el cliente VPN se inyecta mediante las variables de entorno `OPENVPN_PROFILE` y/o `AWSVPN_PROFILE` (al menos una debe estar definida).
+- Estas variables deben contener el archivo `.ovpn` codificado en formato **Base64**.
+- La aplicación decodifica el perfil seleccionado en tiempo de ejecución y lo almacena físicamente en `/tmp/vpn/servipar.ovpn` (para `openvpn`) o `/tmp/vpn/awsvpn.ovpn` (para `awsvpn`) para ser consumido por `openvpn3`.
+- Solo puede existir un perfil VPN conectado a la vez; al iniciar una nueva sesión, se fuerza la desconexión de cualquier sesión previa.
 
 ## 5. Diseño de API
 
 ### 5.1. `POST /api/start`
-- **Descripción**: Inicia el proceso de conexión de la VPN.
+- **Descripción**: Inicia el proceso de conexión de la VPN para el perfil indicado.
+- **Body (JSON opcional)**: `{"profile": "openvpn" | "awsvpn"}`. Si se omite, selecciona el perfil disponible por defecto (`openvpn` si existe, o `awsvpn`).
 - **Flujo de Ejecución**:
-  1. Escribe el perfil decodificado a disco.
-  2. Lanza el comando `sudo openvpn3 session-start --config /tmp/vpn/servipar.ovpn` y captura toda su salida (stdout/stderr).
-  3. Despliega una *goroutine* (hilo secundario) que espera (haciendo polling de 1 segundo) a que aparezca la interfaz de red `tun0`. Al detectarla, ejecuta `openvpn3 log` enviando la salida al stdout de la aplicación para fines de depuración.
-  4. Analiza la salida capturada del comando de inicio utilizando una expresión regular (`https://[^\s]+`) para buscar enlaces de autenticación.
+  1. Valida que el perfil solicitado esté configurado y escribe el perfil decodificado a disco.
+  2. Ejecuta `StopSession()` para garantizar que no haya sesiones previas activas.
+  3. Si el perfil contiene la directiva `auth-federate` (AWS Client VPN SAML):
+     - Utiliza `/usr/local/bin/acvc-openvpn` (OpenVPN compilado en un stage multi-stage de `ubuntu:22.04` con buffers `TLS_CHANNEL_BUF_SIZE = 64 KB`, `USER_PASS_LEN = 64 KB` y `BUF_SIZE_MAX = 4 MB`), superando el límite de 2 KB de OpenVPN estándar para soportar aserciones `SAMLResponse` completas sin dependencias gráficas ni `systemd`.
+     - **Fase 1**: Genera `/tmp/vpn/awsvpn-phase1.ovpn` sin `auth-federate`, ejecuta `sudo acvc-openvpn` con `N/A` / `ACS::35001` y captura tanto el reto `AUTH_FAILED,CRV1:R...:<SID>:...:<URL>` como la IP:Puerto exacta del nodo `[AF_INET]<IP>:<PORT>` que emitió el `SID`.
+     - **Callback SAML**: Levanta un servidor HTTP temporal en `:35001` (con `sync.Once` y timeout de 5 minutos) para recibir el `POST` con `SAMLResponse` (limpiando saltos de línea internos del Base64).
+     - **Fase 2**: Genera `/tmp/vpn/awsvpn-phase2.ovpn` fijando `remote <IP> <PORT>` (eliminando `remote-random-hostname` para garantizar afinidad de nodo con el `SID`), escribe `CRV1::<SID>::<SAMLResponse>` en `/tmp/vpn/aws-saml-creds.txt` (`0600`) y lanza `sudo acvc-openvpn --dev tun0`. Al recibir `PUSH_REPLY`, aplica en `/etc/resolv.conf` los servidores `dhcp-option DNS` enviados por AWS Client VPN (restaurando el `resolv.conf` original al desconectar) para evitar timeouts contra DNS privados de otros perfiles. Una vez activa la interfaz TUN, elimina las credenciales temporales y reactiva los proxies configurados.
+     - Devuelve `auth_required` con la URL de SSO.
+  4. En perfiles estándar (`openvpn3`), lanza `sudo openvpn3 session-start --config <configPath>`, despliega la *goroutine* de monitoreo de `tun0` y `openvpn3 log`, y extrae la URL SSO si aplica.
 - **Respuestas (JSON)**:
   - **Requiere Autenticación SSO**: Si se encuentra una URL, devuelve `{"status": "auth_required", "url": "https://..."}`. El cliente debe visitar esa URL.
-  - **Conectado con Éxito**: Si no hay URL y la interfaz `tun0` está activa, devuelve `{"status": "connected"}`.
+  - **Conectado con Éxito**: Si no hay URL y la interfaz `tun0` está activa, devuelve `{"status": "connected", "profile": "openvpn" | "awsvpn"}`.
   - **Error**: Si falla y no hay `tun0`, devuelve `{"error": "...", "logs": "..."}` con la salida del comando.
 
 ### 5.2. `POST /api/stop`
@@ -47,7 +54,7 @@ Antes de iniciar cualquier conexión, la aplicación garantiza que el entorno op
   1. Exista.
   2. Tenga la bandera `net.FlagUp` activa.
   3. Cuente con al menos una dirección IP asignada.
-- **Respuestas**: Devuelve un booleano indicando el estado `{"connected": true | false}`.
+- **Respuestas**: Devuelve el estado de conexión, los perfiles disponibles y el perfil activo: `{"connected": true | false, "active_profile": "openvpn" | "awsvpn" | "", "available_profiles": [...]}`.
 
 ## 6. Consideraciones para la Integración con UI (`/web`)
 - Cuando la interfaz gráfica llama a `/api/start`, debe estar preparada para recibir un estado `auth_required`. Al recibirlo, debe abrir una ventana, iframe o mostrar un enlace interactivo al usuario para que haga click en la `url` provista.

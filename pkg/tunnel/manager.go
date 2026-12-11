@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ActiveTunnel tracks the state of a running tunnel process.
@@ -37,12 +38,16 @@ func GetStatus(id string) string {
 	return "stopped"
 }
 
-// setStatus updates the memory status of a tunnel.
+// setStatus updates the memory status of a tunnel, creating an entry if needed.
 func setStatus(id, status string) {
 	managerMu.Lock()
 	defer managerMu.Unlock()
 	if t, exists := activeTunnels[id]; exists {
 		t.Status = status
+	} else {
+		activeTunnels[id] = &ActiveTunnel{
+			Status: status,
+		}
 	}
 }
 
@@ -143,8 +148,33 @@ func runTunnel(ctx context.Context, t Tunnel) {
 			"--parameters", params,
 		)
 
-		// Start TCP forwarder to expose 127.0.0.1 (SSM) to 0.0.0.0
-		go tcpForward(ctx, fmt.Sprintf("0.0.0.0:%d", t.LocalPort), fmt.Sprintf("127.0.0.1:%d", ssmPort))
+		// Bind 0.0.0.0:<LocalPort> up-front so any port conflict is reported immediately
+		listener, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", t.LocalPort))
+		if err != nil {
+			log.Printf("[Tunnel %s] Error listening on 0.0.0.0:%d: %v", t.ID, t.LocalPort, err)
+			setStatus(t.ID, fmt.Sprintf("error: port %d unavailable: %v", t.LocalPort, err))
+			return
+		}
+		go serveTCPForward(ctx, listener, fmt.Sprintf("127.0.0.1:%d", ssmPort))
+
+		// Mark connected once session-manager-plugin opens 127.0.0.1:<ssmPort>
+		go func() {
+			ssmAddr := fmt.Sprintf("127.0.0.1:%d", ssmPort)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(400 * time.Millisecond):
+					conn, dialErr := net.DialTimeout("tcp", ssmAddr, 300*time.Millisecond)
+					if dialErr == nil {
+						_ = conn.Close()
+						log.Printf("[Tunnel %s] Local port %d is now active -> %s:%d", t.ID, t.LocalPort, t.RemoteHost, t.RemotePort)
+						setStatus(t.ID, "connected")
+						return
+					}
+				}
+			}
+		}()
 
 	case TypeSSH:
 		args := []string{
@@ -174,8 +204,10 @@ func runTunnel(ctx context.Context, t Tunnel) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	log.Printf("[Tunnel %s] Starting %s tunnel to %s...", t.ID, t.Type, t.RemoteHost)
-	setStatus(t.ID, "connected")
+	log.Printf("[Tunnel %s] Starting %s tunnel to %s:%d (local port %d)...", t.ID, t.Type, t.RemoteHost, t.RemotePort, t.LocalPort)
+	if t.Type == TypeSSH {
+		setStatus(t.ID, "connected")
+	}
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -263,14 +295,8 @@ func getFreePort() (int, error) {
 	return port, nil
 }
 
-// tcpForward handles port forwarding from a local listening address (e.g. 0.0.0.0:port)
-// to a destination address (e.g. 127.0.0.1:ssmPort).
-func tcpForward(ctx context.Context, listenAddr, dialAddr string) {
-	listener, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		log.Printf("[TCP Forward] Error listening on %s: %v", listenAddr, err)
-		return
-	}
+// serveTCPForward forwards accepted connections from an already-bound listener to dialAddr.
+func serveTCPForward(ctx context.Context, listener net.Listener, dialAddr string) {
 	defer listener.Close()
 
 	go func() {
