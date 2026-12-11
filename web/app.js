@@ -381,6 +381,15 @@ async function triggerSSOLogin(id) {
 async function toggleTunnelStatus(id, action) {
     try {
         const res = await fetch(`/api/tunnels/${id}/${action}`, { method: 'POST' });
+        if (res.status === 401) {
+            const data = await res.json().catch(() => ({}));
+            if (data.auth_url) {
+                const openUrl = buildSSOOpenURL(data.auth_url, data.user_code);
+                window.open(openUrl, '_blank');
+            }
+            fetchTunnels(false);
+            return;
+        }
         if (!res.ok) {
             const err = await res.text();
             alert("Tunnel action failed: " + err);

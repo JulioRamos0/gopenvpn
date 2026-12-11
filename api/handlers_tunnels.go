@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -104,20 +105,15 @@ func getTunnelsHandler(w http.ResponseWriter, _ *http.Request) {
 		tunnels[i].Status = tunnel.GetStatus(t.ID)
 
 		if t.Type == tunnel.TypeAWSSSM && t.IsSSO {
-			profile := strings.TrimSpace(t.AWSProfile)
-			if profile == "" {
-				profile = "default"
-			}
-
 			// Check if active session in memory
 			if sess, exists := tunnel.GetSSOSession(t.ID); exists && !sess.Done {
 				tunnels[i].SSOAuthURL = sess.AuthURL
 				tunnels[i].SSOUserCode = sess.UserCode
 				tunnels[i].Status = "authenticating"
 			} else {
-				isAuth := tunnel.CheckSSOAuthenticated(profile)
+				isAuth := tunnel.CheckSSOAuthenticatedForTunnel(t)
 				tunnels[i].SSOAuthenticated = isAuth
-				if !isAuth && (tunnels[i].Status == "stopped" || tunnels[i].Status == "") {
+				if !isAuth && tunnels[i].Status != "connected" && tunnels[i].Status != "connecting" {
 					tunnels[i].Status = "needs_login"
 				}
 			}
@@ -196,6 +192,21 @@ func startTunnelHandler(w http.ResponseWriter, _ *http.Request, id string) {
 	for _, t := range tunnels {
 		if t.ID == id {
 			if err := tunnel.StartTunnel(t); err != nil {
+				if errors.Is(err, tunnel.ErrSSORequired) {
+					sess, loginErr := tunnel.InvalidateAndRestartSSO(t, err.Error())
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnauthorized)
+					resp := map[string]interface{}{
+						"sso_required": true,
+						"error":        err.Error(),
+					}
+					if loginErr == nil && sess != nil {
+						resp["auth_url"] = sess.AuthURL
+						resp["user_code"] = sess.UserCode
+					}
+					json.NewEncoder(w).Encode(resp)
+					return
+				}
 				http.Error(w, err.Error(), http.StatusConflict)
 				return
 			}
@@ -248,12 +259,7 @@ func ssoStatusTunnelHandler(w http.ResponseWriter, _ *http.Request, id string) {
 
 	for _, t := range tunnels {
 		if t.ID == id {
-			profile := strings.TrimSpace(t.AWSProfile)
-			if profile == "" {
-				profile = "default"
-			}
-
-			isAuth := tunnel.CheckSSOAuthenticated(profile)
+			isAuth := tunnel.CheckSSOAuthenticatedForTunnel(t)
 			resp := map[string]interface{}{
 				"authenticated": isAuth,
 			}

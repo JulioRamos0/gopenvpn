@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -62,9 +63,9 @@ func StartTunnel(t Tunnel) error {
 		if err := EnsureAWSConfig(t); err != nil {
 			return fmt.Errorf("failed to prepare AWS SSO config: %v", err)
 		}
-		if !CheckSSOAuthenticated(profile) {
+		if !CheckSSOAuthenticatedForTunnel(t) {
 			setStatus(t.ID, "needs_login")
-			return fmt.Errorf("AWS SSO authentication required for profile '%s'. Please authenticate first", profile)
+			return fmt.Errorf("%w for profile '%s'", ErrSSORequired, profile)
 		}
 	}
 
@@ -128,6 +129,10 @@ func runTunnel(ctx context.Context, t Tunnel) {
 			target, err = resolveAWSTarget(ctx, t.TargetTags, profile)
 			if err != nil {
 				log.Printf("[Tunnel %s] %v", t.ID, err)
+				if t.IsSSO && IsAWSSSOError(err.Error()) {
+					_, _ = InvalidateAndRestartSSO(t, err.Error())
+					return
+				}
 				setStatus(t.ID, fmt.Sprintf("error: target resolution: %v", err))
 				return
 			}
@@ -201,8 +206,9 @@ func runTunnel(ctx context.Context, t Tunnel) {
 		return
 	}
 
+	var stderrBuf bytes.Buffer
 	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stderr = io.MultiWriter(os.Stderr, &stderrBuf)
 
 	log.Printf("[Tunnel %s] Starting %s tunnel to %s:%d (local port %d)...", t.ID, t.Type, t.RemoteHost, t.RemotePort, t.LocalPort)
 	if t.Type == TypeSSH {
@@ -215,8 +221,19 @@ func runTunnel(ctx context.Context, t Tunnel) {
 			log.Printf("[Tunnel %s] Stopped cleanly", t.ID)
 			return
 		}
-		log.Printf("[Tunnel %s] Error: %v", t.ID, err)
-		setStatus(t.ID, fmt.Sprintf("error: %v", err))
+		errMsg := strings.TrimSpace(stderrBuf.String())
+		combinedErr := fmt.Sprintf("%v %s", err, errMsg)
+		log.Printf("[Tunnel %s] Error: %s", t.ID, strings.TrimSpace(combinedErr))
+
+		if t.Type == TypeAWSSSM && t.IsSSO && IsAWSSSOError(combinedErr) {
+			_, _ = InvalidateAndRestartSSO(t, combinedErr)
+			return
+		}
+		if errMsg != "" {
+			setStatus(t.ID, fmt.Sprintf("error: %s", errMsg))
+		} else {
+			setStatus(t.ID, fmt.Sprintf("error: %v", err))
+		}
 	} else {
 		// exited on its own
 		log.Printf("[Tunnel %s] Exited on its own", t.ID)

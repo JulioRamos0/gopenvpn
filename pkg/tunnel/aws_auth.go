@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -17,6 +19,9 @@ import (
 	"time"
 )
 
+// ErrSSORequired indicates the tunnel requires AWS SSO login before starting.
+var ErrSSORequired = errors.New("AWS SSO authentication required")
+
 // SSOAuthSession tracks active AWS SSO login process
 type SSOAuthSession struct {
 	AuthURL   string             `json:"auth_url"`
@@ -28,8 +33,10 @@ type SSOAuthSession struct {
 }
 
 var (
-	ssoSessions   = make(map[string]*SSOAuthSession)
-	ssoSessionsMu sync.RWMutex
+	ssoSessions    = make(map[string]*SSOAuthSession)
+	ssoInvalidated = make(map[string]bool)
+	lastSSOLoginAt = make(map[string]time.Time)
+	ssoSessionsMu  sync.RWMutex
 
 	reSSOURL  = regexp.MustCompile(`https://[^\s]+`)
 	reSSOCode = regexp.MustCompile(`\b([A-Z0-9]{4}-[A-Z0-9]{4})\b`)
@@ -193,61 +200,133 @@ type ssoCacheToken struct {
 	ExpiresAt   string `json:"expiresAt"`
 }
 
-// hasValidCachedSSOToken performs an instant (<1ms) check on ~/.aws/sso/cache/*.json
-// so periodic UI polling never blocks on slow DNS/network calls.
-func hasValidCachedSSOToken() bool {
+// ssoCacheFileForStartURL computes the exact AWS CLI SSO cache filename: sha1(startUrl).json
+func ssoCacheFileForStartURL(ssoStartURL string) (string, error) {
 	awsDir, err := GetAWSDir()
 	if err != nil {
+		return "", err
+	}
+	sum := sha1.Sum([]byte(strings.TrimSpace(ssoStartURL)))
+	filename := fmt.Sprintf("%x.json", sum)
+	return filepath.Join(awsDir, "sso", "cache", filename), nil
+}
+
+// hasValidCachedSSOTokenForURL checks the exact SHA-1 cache file AWS CLI uses for the tunnel's sso_start_url.
+func hasValidCachedSSOTokenForURL(ssoStartURL string) bool {
+	cleanURL := strings.TrimSpace(ssoStartURL)
+	if cleanURL == "" {
 		return false
 	}
-	cacheDir := filepath.Join(awsDir, "sso", "cache")
-	entries, err := os.ReadDir(cacheDir)
+	cacheFile, err := ssoCacheFileForStartURL(cleanURL)
 	if err != nil {
 		return false
 	}
-	now := time.Now().UTC()
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(cacheDir, entry.Name()))
-		if err != nil {
-			continue
-		}
-		var tok ssoCacheToken
-		if err := json.Unmarshal(data, &tok); err != nil {
-			continue
-		}
-		if tok.AccessToken == "" || tok.ExpiresAt == "" {
-			continue
-		}
-		// AWS CLI writes RFC3339 / ISO8601 UTC timestamps (e.g. "2026-12-11T08:39:35Z" or "...UTC")
-		expStr := strings.ReplaceAll(tok.ExpiresAt, "UTC", "Z")
-		if exp, err := time.Parse(time.RFC3339, expStr); err == nil {
-			if exp.After(now.Add(30 * time.Second)) {
-				return true
-			}
+	data, err := os.ReadFile(cacheFile)
+	if err != nil {
+		return false
+	}
+	var tok ssoCacheToken
+	if err := json.Unmarshal(data, &tok); err != nil {
+		return false
+	}
+	if tok.AccessToken == "" || tok.ExpiresAt == "" {
+		return false
+	}
+	if tok.StartURL != "" && strings.TrimSpace(tok.StartURL) != cleanURL {
+		return false
+	}
+	expStr := strings.ReplaceAll(tok.ExpiresAt, "UTC", "Z")
+	if exp, err := time.Parse(time.RFC3339, expStr); err == nil {
+		return exp.After(time.Now().UTC().Add(30 * time.Second))
+	}
+	return false
+}
+
+// CheckSSOAuthenticatedForTunnel verifies SSO status specifically for the given tunnel's sso_start_url
+// and respects runtime invalidations triggered by AWS CLI token errors.
+func CheckSSOAuthenticatedForTunnel(t Tunnel) bool {
+	if t.Type != TypeAWSSSM || !t.IsSSO {
+		return true
+	}
+
+	ssoSessionsMu.RLock()
+	invalidated := ssoInvalidated[t.ID]
+	ssoSessionsMu.RUnlock()
+	if invalidated {
+		return false
+	}
+
+	if strings.TrimSpace(t.SSOStartURL) != "" {
+		return hasValidCachedSSOTokenForURL(t.SSOStartURL)
+	}
+
+	return CheckSSOAuthenticated(t.AWSProfile)
+}
+
+// CheckSSOAuthenticated checks if an AWS profile has valid credentials via STS.
+func CheckSSOAuthenticated(profile string) bool {
+	if profile == "" {
+		profile = "default"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "aws", "sts", "get-caller-identity", "--profile", profile)
+	return cmd.Run() == nil
+}
+
+// IsAWSSSOError detects AWS CLI SSO / credential errors that require resetting SSO state.
+func IsAWSSSOError(msg string) bool {
+	lower := strings.ToLower(msg)
+	patterns := []string{
+		"error loading sso token",
+		"token for ",
+		"does not exist",
+		"sso session",
+		"expiredtoken",
+		"token has expired",
+		"security token",
+		"unauthorized",
+		"unable to locate credentials",
+		"invalidgrant",
+		"error retrieving sso",
+		"exit status 255",
+		"exit status 254",
+	}
+	for _, p := range patterns {
+		if strings.Contains(lower, p) {
+			return true
 		}
 	}
 	return false
 }
 
-// CheckSSOAuthenticated checks if the AWS SSO profile has a valid cached token,
-// falling back to `aws sts get-caller-identity` only when needed.
-func CheckSSOAuthenticated(profile string) bool {
-	if hasValidCachedSSOToken() {
-		return true
+// InvalidateAndRestartSSO resets the tunnel's SSO authentication status, removes stale cached token,
+// and triggers a fresh SSO login flow automatically.
+func InvalidateAndRestartSSO(t Tunnel, reason string) (*SSOAuthSession, error) {
+	log.Printf("[Tunnel %s] SSO token error detected (%s). Resetting SSO status...", t.ID, reason)
+
+	if strings.TrimSpace(t.SSOStartURL) != "" {
+		if cacheFile, err := ssoCacheFileForStartURL(t.SSOStartURL); err == nil {
+			_ = os.Remove(cacheFile)
+		}
 	}
 
-	if profile == "" {
-		profile = "default"
+	ssoSessionsMu.Lock()
+	ssoInvalidated[t.ID] = true
+	lastLogin := lastSSOLoginAt[t.ID]
+	ssoSessionsMu.Unlock()
+
+	setStatus(t.ID, "needs_login")
+
+	// Avoid an infinite re-login loop if a fresh login just succeeded within the last 20 seconds
+	if !lastLogin.IsZero() && time.Since(lastLogin) < 20*time.Second {
+		log.Printf("[Tunnel %s] Skipping automatic SSO re-trigger (recent login <20s ago); manual re-auth enabled.", t.ID)
+		return nil, nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, "aws", "sts", "get-caller-identity", "--profile", profile)
-	return cmd.Run() == nil
+	return StartSSOLogin(t)
 }
 
 // GetSSOSession returns the current SSO auth session for a tunnel
@@ -379,9 +458,12 @@ func StartSSOLogin(t Tunnel) (*SSOAuthSession, error) {
 		sess.Done = true
 		if waitErr != nil {
 			sess.Error = waitErr.Error()
+			ssoInvalidated[t.ID] = true
 			setStatus(t.ID, "needs_login")
 			ssoSessionsMu.Unlock()
 		} else {
+			delete(ssoInvalidated, t.ID)
+			lastSSOLoginAt[t.ID] = time.Now()
 			log.Printf("[AWS SSO %s] Authentication successful! Auto-starting tunnel %s...", profile, t.Name)
 			setStatus(t.ID, "stopped")
 			ssoSessionsMu.Unlock()

@@ -82,8 +82,8 @@ El estado y definición de los túneles se persistirá de manera local en `data/
 
 ## 4. Endpoints API (Go Backend)
 - **`GET /api/tunnels`**: Lista todos los túneles y su estado en memoria (`stopped`, `connected`, `needs_login`, `authenticating`, `error`).
-  - Para túneles SSO, el backend valida de forma instantánea el caché local de tokens OIDC (`~/.aws/sso/cache/*.json`) para evitar bloqueos por red/DNS en cada polling, usando `aws sts get-caller-identity --profile <perfil>` únicamente como respaldo.
-  - Si el token expiró o no existe sesión activa, expone `sso_authenticated: false` y el túnel pasa a estado `needs_login`.
+  - Para túneles SSO, el backend valida de forma instantánea el archivo exacto de caché OIDC asociado al `sso_start_url` del túnel (`~/.aws/sso/cache/<sha1(sso_start_url)>.json`) evitando falsos positivos entre distintos portales o variaciones de URL.
+  - Si el token expiró, no existe sesión activa o se detecta un fallo de token/credenciales en tiempo de ejecución (`aws ec2` / `aws ssm`), el backend invalida el estado SSO (`sso_authenticated: false`), pasa el túnel a `needs_login` y dispara automáticamente un nuevo flujo `aws sso login`.
 - **`POST /api/tunnels`**: Crea un nuevo túnel en `data/tunnels.json` y genera/actualiza la configuración del perfil AWS en `~/.aws/config`.
 - **`PUT /api/tunnels/:id`**: Actualiza los datos de un túnel existente.
 - **`DELETE /api/tunnels/:id`**: Elimina un túnel.
@@ -103,7 +103,7 @@ El estado y definición de los túneles se persistirá de manera local en `data/
   - Cambia el estado a `authenticating`.
   - El backend mantiene un worker que espera a que el usuario complete la autorización en el navegador; al finalizar con éxito, marca la sesión como autenticada e **inicia automáticamente el túnel** (`StartTunnel`), verificando la apertura real del puerto local antes de pasar el estado a `connected`.
 - **`POST /api/tunnels/:id/start`**: Inicia el subproceso SSM o la conexión SSH.
-  - Si es de tipo SSO y `sso_authenticated == false`, rechaza el inicio directo e instruye a completar el login SSO primero o dispara el flujo de login.
+  - Si es de tipo SSO y `sso_authenticated == false` (o el comando AWS falla por token SSO inválido/inexistente), reinicia automáticamente el estado de SSO, inicia `aws sso login` y devuelve `401 Unauthorized` con `auth_url` y `user_code` para re-autenticar de inmediato.
 - **`POST /api/tunnels/:id/stop`**: Apaga y limpia los subprocesos del túnel seleccionado.
 
 ---
